@@ -1,5 +1,6 @@
 local deadline = require "resty.retry_budget.deadline"
 
+local floor = math.floor
 local huge = math.huge
 local match = string.match
 local pairs = pairs
@@ -73,6 +74,21 @@ local function choose_fallback(client, prev, cand, may_retry)
 end
 
 function _M.run(client, uri, params, hedge_opt, meta, deadline_ms, start, call_ctx)
+    local max_hedges = hedge_opt.max_hedges
+    if max_hedges == nil then
+        max_hedges = 1
+    elseif type(max_hedges) ~= "number"
+        or max_hedges ~= floor(max_hedges)
+        or max_hedges < 0 or max_hedges >= huge then
+        meta.hedge_skipped = "bad_max_hedges"
+        return client:sequential(uri, params, meta, 0, nil, nil, nil,
+                                 deadline_ms, start, call_ctx)
+    elseif max_hedges == 0 then
+        meta.hedge_skipped = "max_hedges"
+        return client:sequential(uri, params, meta, 0, nil, nil, nil,
+                                 deadline_ms, start, call_ctx)
+    end
+
     local delay_ms, derr = resolve_delay(client, hedge_opt)
     if not delay_ms then
         meta.hedge_skipped = derr
@@ -80,7 +96,6 @@ function _M.run(client, uri, params, hedge_opt, meta, deadline_ms, start, call_c
                                  deadline_ms, start, call_ctx)
     end
 
-    local max_hedges = hedge_opt.max_hedges or 1
     local bad_waits = hedge_opt.bad_status_waits
     if bad_waits == nil then
         bad_waits = true
@@ -177,27 +192,16 @@ function _M.run(client, uri, params, hedge_opt, meta, deadline_ms, start, call_c
     end
 
     local function arm_timer(ms)
-        local remain = deadline.remaining_ms(deadline_ms, start, client.clock())
         local sleep_ms = ms > 0 and ms or 0
-        local hit_deadline = false
-        if remain and remain < sleep_ms then
-            sleep_ms = remain
-            hit_deadline = true
-        end
-        if hit_deadline and sleep_ms < 1 - 1e-3 then
-            meta.deadline_exceeded = true
+        local remain = deadline.remaining_ms(deadline_ms, start, client.clock())
+        if remain and remain <= sleep_ms then
+            -- No hedge can fire before the deadline; deadline_timer owns expiry.
             return
-        end
-        if sleep_ms < 1 and hit_deadline then
-            sleep_ms = 1
         end
         timer = ngx.thread.spawn(function()
             local ok, err = pcall(ngx.sleep, sleep_ms / 1000)
             if not ok then
                 return { id = 0, err = err }
-            end
-            if hit_deadline then
-                return { id = 0, deadline = true }
             end
             return { id = 0 }
         end)
@@ -211,7 +215,10 @@ function _M.run(client, uri, params, hedge_opt, meta, deadline_ms, start, call_c
         end
         local dsleep = remain < 1 and 1 or remain
         deadline_timer = ngx.thread.spawn(function()
-            ngx.sleep(dsleep / 1000)
+            local ok, err = pcall(ngx.sleep, dsleep / 1000)
+            if not ok then
+                return { id = -1, err = err }
+            end
             return { id = -1 }
         end)
     end
@@ -275,7 +282,23 @@ function _M.run(client, uri, params, hedge_opt, meta, deadline_ms, start, call_c
         local sample_kind, class = pkt.sample_kind, pkt.class
 
         remain = deadline.remaining_ms(deadline_ms, start, client.clock())
-        if who == -1 or pkt.deadline or (remain and remain <= 0) then
+        if who == -1 and pkt.err and not (remain and remain <= 0) then
+            deadline_timer = nil
+            for _, slot in pairs(slots) do
+                cancel(slot, false)
+            end
+            stop_timers()
+            meta.attempts = spawned
+            if fallback then
+                meta.winner = fallback.id
+                return fallback.res, fallback.err, meta
+            end
+            return nil, pkt.err, meta
+        end
+        if who == -1 or (remain and remain <= 0) then
+            if who == -1 then
+                deadline_timer = nil
+            end
             if type(who) == "number" and who >= 1 and slots[who] then
                 if pending[who] then
                     pending[who] = nil
@@ -302,7 +325,14 @@ function _M.run(client, uri, params, hedge_opt, meta, deadline_ms, start, call_c
 
         if who == 0 then
             timer = nil
-            if pending_count > 0
+            if pkt.err then
+                if not meta.hedged then
+                    meta.hedge_skipped = "timer"
+                end
+                if pending_count == 0 then
+                    break
+                end
+            elseif pending_count > 0
                 and spawned < client.max_attempts and hedges < max_hedges then
                 if client.budget:try_acquire() then
                     hedges = hedges + 1

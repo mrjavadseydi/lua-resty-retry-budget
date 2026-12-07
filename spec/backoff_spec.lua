@@ -52,4 +52,44 @@ describe("backoff", function()
             "Sun, 06 Nov 1994 08:49:37 GMT", 150))
         _G.ngx = saved
     end)
+
+    it("seeds per-worker PRNG independently when worker pid changes", function()
+        local saved = _G.ngx
+        backoff._reset()
+
+        local function sample_for_pid(pid)
+            _G.ngx = {
+                now = function() return 1700000000.123 end,
+                worker = {
+                    pid = function() return pid end,
+                    id = function() return pid % 4 end,
+                },
+            }
+            local out = {}
+            for i = 1, 8 do
+                local v = backoff.default_random()
+                assert.is_true(v >= 0 and v < 1)
+                out[i] = v
+            end
+            return out
+        end
+
+        local seq1 = sample_for_pid(1001)
+        local seq2 = sample_for_pid(1002)
+        local differ = false
+        for i = 1, #seq1 do
+            if seq1[i] ~= seq2[i] then
+                differ = true
+                break
+            end
+        end
+        assert.is_true(differ)
+
+        -- Default delay_ms works without an explicit random argument.
+        local d = backoff.delay_ms(2, 25, 1000)
+        assert.is_true(d >= 0 and d <= 50)
+
+        backoff._reset()
+        _G.ngx = saved
+    end)
 end)

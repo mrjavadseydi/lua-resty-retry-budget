@@ -6,12 +6,12 @@ local deadline = require "resty.retry_budget.deadline"
 local byte = string.byte
 local find = string.find
 local floor = math.floor
+local format = string.format
 local gmatch = string.gmatch
 local huge = math.huge
 local lower = string.lower
 local match = string.match
 local min = math.min
-local random = math.random
 local sub = string.sub
 local upper = string.upper
 local concat = table.concat
@@ -268,7 +268,7 @@ function _M.new(name, opts)
         budget = budget,
         estimator = est,
         clock = clock,
-        random = opts.random or random,
+        random = opts.random or backoff.default_random,
         http = http,
         http_headers = http_headers,
         max_attempts = max_attempts,
@@ -453,6 +453,54 @@ local function recv_exact(clock, deadline_ms, start, sock, read_timeout, n)
     return concat(chunks), nil, false
 end
 
+local function has_token(header, want)
+    local len = #header
+    local want_len = #want
+    local pos = 1
+    while pos <= len do
+        local comma = find(header, ",", pos, true)
+        local i = pos
+        local j = comma and (comma - 1) or len
+        while i <= j do
+            local b = byte(header, i)
+            if b ~= 32 and b ~= 9 then
+                break
+            end
+            i = i + 1
+        end
+        while j >= i do
+            local b = byte(header, j)
+            if b ~= 32 and b ~= 9 then
+                break
+            end
+            j = j - 1
+        end
+        if j - i + 1 == want_len and lower(sub(header, i, j)) == want then
+            return true
+        end
+        if not comma then
+            break
+        end
+        pos = comma + 1
+    end
+    return false
+end
+
+local function is_ip(host)
+    if type(host) ~= "string" then
+        return false
+    end
+    if find(host, ":", 1, true) then
+        return true
+    end
+    local a, b, c, d = match(host, "^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+    if not a then
+        return false
+    end
+    a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+    return a <= 255 and b <= 255 and c <= 255 and d <= 255
+end
+
 local function apply_keepalive(httpc, version, headers)
     local connection = headers["Connection"]
     if type(connection) == "table" then
@@ -464,9 +512,8 @@ local function apply_keepalive(httpc, version, headers)
         end
         return
     end
-    connection = lower(connection)
-    if (version == 1.1 and find(connection, "close", 1, true))
-        or (version == 1.0 and not find(connection, "keep-alive", 1, true)) then
+    if (version == 1.1 and has_token(connection, "close"))
+        or (version == 1.0 and not has_token(connection, "keep-alive")) then
         httpc.keepalive = false
     end
 end
@@ -716,7 +763,7 @@ local function close_httpc(httpc)
     httpc:close()
 end
 
-local function send_body(self, sock, body, deadline_ms, start)
+local function send_body(self, sock, body, chunked, deadline_ms, start)
     local streaming = type(body) == "function"
     while true do
         local chunk, err
@@ -729,16 +776,43 @@ local function send_body(self, sock, body, deadline_ms, start)
             if err then
                 return nil, err, false
             end
+            if chunked then
+                local ok, aerr, capped = arm(self.clock, deadline_ms, start,
+                                             sock, self.send_timeout)
+                if not ok then
+                    return nil, aerr, capped
+                end
+                ok, err = sock:send("0\r\n\r\n")
+                if not ok then
+                    return nil, err, capped
+                end
+            end
             return true
         end
-        local ok, aerr, capped = arm(self.clock, deadline_ms, start, sock,
-                                     self.send_timeout)
-        if not ok then
-            return nil, aerr, capped
+        local payload = chunk
+        local skip = false
+        if streaming then
+            if type(chunk) == "table" then
+                chunk = concat(chunk)
+            end
+            if chunk == "" then
+                skip = true
+            elseif chunked then
+                payload = { format("%x\r\n", #chunk), chunk, "\r\n" }
+            else
+                payload = chunk
+            end
         end
-        ok, err = sock:send(chunk)
-        if not ok then
-            return nil, err, capped
+        if not skip then
+            local ok, aerr, capped = arm(self.clock, deadline_ms, start, sock,
+                                         self.send_timeout)
+            if not ok then
+                return nil, aerr, capped
+            end
+            ok, err = sock:send(payload)
+            if not ok then
+                return nil, err, capped
+            end
         end
         if not streaming then
             return true
@@ -858,11 +932,15 @@ function _M.attempt(self, uri, params, deadline_ms, slot, request_start, call_ct
     if slot then
         slot.io_started = true
     end
+    local ssl_server_name = params.ssl_server_name
+    if ssl_server_name == nil and not is_ip(host) then
+        ssl_server_name = host
+    end
     ok, err = httpc:connect({
         scheme = scheme,
         host = host,
         port = port,
-        ssl_server_name = params.ssl_server_name or host,
+        ssl_server_name = ssl_server_name,
         ssl_verify = params.ssl_verify,
         ssl_client_cert = params.ssl_client_cert,
         ssl_client_priv_key = params.ssl_client_priv_key,
@@ -898,6 +976,7 @@ function _M.attempt(self, uri, params, deadline_ms, slot, request_start, call_ct
             and match(lower(expect), "^[ \t]*(.-)[ \t]*$") == "100-continue"
     end
     local body_pending = false
+    local chunked_body = false
     if expect_continue and req_headers then
         for k in pairs(req_headers) do
             if type(k) == "string" and lower(k) == "expect" then
@@ -905,6 +984,9 @@ function _M.attempt(self, uri, params, deadline_ms, slot, request_start, call_ct
             end
         end
         body_pending = params.body ~= nil
+        if body_pending and type(params.body) == "function" then
+            chunked_body = _M.header(req_headers, "Content-Length") == nil
+        end
     end
     local req = {
         method = method,
@@ -953,7 +1035,8 @@ function _M.attempt(self, uri, params, deadline_ms, slot, request_start, call_ct
         end
         if status == 100 and body_pending then
             body_pending = false
-            ok, err, capped = send_body(self, sock, req.body, deadline_ms, origin)
+            ok, err, capped = send_body(self, sock, req.body, chunked_body,
+                                        deadline_ms, origin)
             if not ok then
                 local class = class_of("send", err, capped)
                 local elapsed = (self.clock() - started) * 1000

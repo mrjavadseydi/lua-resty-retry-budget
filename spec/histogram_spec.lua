@@ -251,4 +251,86 @@ describe("histogram", function()
         assert.near(exact(0.95), est:percentile(95), exact(0.95) * 0.05)
         assert.near(exact(0.99), est:percentile(99), exact(0.99) * 0.05)
     end)
+
+    it("retries name registration after a busy lock on histogram.new", function()
+        local box = env_at(10)
+        box.dict:set("rb:\0lock", "1", 30)
+        local est = estimator("hist_only", box)
+        assert.is_true(est._st.unindexed)
+        assert.is_nil(box.dict:get("rb:\0names"))
+
+        box.dict:delete("rb:\0lock")
+        assert.is_true(est:record(25))
+        assert.is_false(est._st.unindexed)
+        local blob = box.dict:get("rb:\0names")
+        assert.is_truthy(blob and blob:find("hist_only", 1, true))
+    end)
+
+    it("logs dict read errors and preserves cached counts on refresh failure", function()
+        local logs = {}
+        local saved = _G.ngx
+        _G.ngx = {
+            ERR = 3,
+            WARN = 4,
+            log = function(_, ...)
+                local parts = {}
+                for i = 1, select("#", ...) do
+                    parts[i] = tostring(select(i, ...))
+                end
+                logs[#logs + 1] = table.concat(parts)
+            end,
+        }
+        local box = env_at(20)
+        local est = estimator("read_err", box, { min_samples = 1 })
+        for _ = 1, 5 do
+            assert.is_true(est:record(40))
+        end
+        local p50 = est:percentile(50)
+        assert.is_true(p50 > 30 and p50 < 50)
+
+        -- Advance past 1s throttle and fail dict:get mid-scan.
+        box.now = 22
+        local orig_get = box.dict.get
+        local calls = 0
+        box.dict.get = function(d, k)
+            calls = calls + 1
+            if calls == 5 then
+                return nil, "bad zone"
+            end
+            return orig_get(d, k)
+        end
+        local p50_after = est:percentile(50)
+        assert.equal(p50, p50_after)
+        assert.equal(5, est:samples())
+        assert.is_true(#logs >= 1)
+        assert.is_truthy(logs[1]:find("histogram read failed: bad zone", 1, true))
+
+        box.dict.get = orig_get
+        _G.ngx = saved
+    end)
+
+    it("does not mutate st.clock or write hcfg in percentiles_for", function()
+        local box = env_at(10)
+        local orig_clock = box.clock
+        local est = estimator("clock_keep", box, { min_samples = 1 })
+        assert.is_true(est:record(20))
+
+        local other_now = 10
+        local other_clock = function() return other_now end
+        local res = histogram.percentiles_for(box.dict, "retry_budget", "clock_keep", other_clock)
+        assert.is_true(res.p50 > 15 and res.p50 < 25)
+        assert.is_true(rawequal(orig_clock, est._st.clock))
+
+        -- Cold worker reads hcfg without calling dict:set.
+        histogram._reset()
+        local sets = 0
+        local orig_set = box.dict.set
+        box.dict.set = function(d, k, v, ttl)
+            sets = sets + 1
+            return orig_set(d, k, v, ttl)
+        end
+        local cold = histogram.percentiles_for(box.dict, "retry_budget", "clock_keep", orig_clock)
+        assert.is_true(cold.p50 > 15 and cold.p50 < 25)
+        assert.equal(0, sets)
+    end)
 end)

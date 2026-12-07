@@ -89,9 +89,18 @@ local function scripted_http(exchanges, on_keepalive)
                 return data
             end
             local httpc = { sock = sock, keepalive = true }
-            function httpc:parse_uri()
+            function httpc:parse_uri(uri)
                 if ex.bad_uri then
                     return nil, "bad uri"
+                end
+                if ex.parsed then
+                    return ex.parsed
+                end
+                if type(uri) == "string" then
+                    local scheme, host = uri:match("^(https?)://([^/]+)")
+                    if scheme and host then
+                        return { scheme, host, scheme == "https" and 443 or 80, "/", nil }
+                    end
                 end
                 return { "http", "127.0.0.1", 80, "/", nil }
             end
@@ -821,5 +830,159 @@ describe("client attempts", function()
         assert.is_truthy(err)
         assert.is_true(meta.deadline_exceeded)
         assert.equal(0, c3.estimator:samples())
+    end)
+
+    it("chunk-frames deferred streaming bodies after 100 Continue when Content-Length is absent", function()
+        local script = scripted_http({
+            {
+                lines = {
+                    "HTTP/1.1 100 Continue", "",
+                    "HTTP/1.1 200 OK", "Content-Length: 2", "",
+                },
+                chunks = { "ok" },
+            },
+            {
+                lines = {
+                    "HTTP/1.1 100 Continue", "",
+                    "HTTP/1.1 200 OK", "Content-Length: 2", "",
+                },
+                chunks = { "ok" },
+            },
+        })
+        local c = client.new("chunked_100", {
+            dict_obj = fake.new(clock_of(box)),
+            clock = clock_of(box),
+        })
+
+        local parts = { "hello", "", { " ", "world!" } }
+        local idx = 0
+        local res, err = c:request_uri("http://127.0.0.1/", {
+            method = "POST",
+            headers = { Expect = "100-continue" },
+            body = function()
+                idx = idx + 1
+                return parts[idx]
+            end,
+        })
+        assert.is_nil(err)
+        assert.equal(200, res.status)
+        assert.same({
+            { "5\r\n", "hello", "\r\n" },
+            { "7\r\n", " world!", "\r\n" },
+            "0\r\n\r\n",
+        }, script.sent)
+
+        -- With explicit Content-Length, sends raw chunks without chunk framing.
+        local raw_parts = { "ab", "", "cde" }
+        local ridx = 0
+        res, err = c:request_uri("http://127.0.0.1/", {
+            method = "POST",
+            headers = { Expect = "100-continue", ["Content-Length"] = "5" },
+            body = function()
+                ridx = ridx + 1
+                return raw_parts[ridx]
+            end,
+        })
+        assert.is_nil(err)
+        assert.equal(200, res.status)
+        assert.same({
+            { "5\r\n", "hello", "\r\n" },
+            { "7\r\n", " world!", "\r\n" },
+            "0\r\n\r\n",
+            "ab",
+            "cde",
+        }, script.sent)
+    end)
+
+    it("omits SNI for IPv4 and IPv6 literals unless explicitly overridden", function()
+        local script = scripted_http({
+            { lines = { "HTTP/1.1 200 OK", "Content-Length: 2", "" }, chunks = { "ok" } },
+            {
+                parsed = { "https", "[::1]", 443, "/", nil },
+                lines = { "HTTP/1.1 200 OK", "Content-Length: 2", "" },
+                chunks = { "ok" },
+            },
+            { lines = { "HTTP/1.1 200 OK", "Content-Length: 2", "" }, chunks = { "ok" } },
+            { lines = { "HTTP/1.1 200 OK", "Content-Length: 2", "" }, chunks = { "ok" } },
+        })
+        local c = client.new("sni_ip", {
+            dict_obj = fake.new(clock_of(box)),
+            clock = clock_of(box),
+        })
+
+        assert.is_truthy(c:request_uri("https://127.0.0.1/"))
+        assert.is_nil(script.connect_opts[1].ssl_server_name)
+
+        assert.is_truthy(c:request_uri("https://[::1]/"))
+        assert.is_nil(script.connect_opts[2].ssl_server_name)
+
+        assert.is_truthy(c:request_uri("https://payments.internal/"))
+        assert.equal("payments.internal", script.connect_opts[3].ssl_server_name)
+
+        assert.is_truthy(c:request_uri("https://127.0.0.1/", {
+            ssl_server_name = "override.internal",
+        }))
+        assert.equal("override.internal", script.connect_opts[4].ssl_server_name)
+    end)
+
+    it("matches Connection header tokens rather than substrings", function()
+        local script = scripted_http({
+            {
+                lines = {
+                    "HTTP/1.1 200 OK",
+                    "Connection: X-Disclose-Reason",
+                    "Content-Length: 2",
+                    "",
+                },
+                chunks = { "ok" },
+            },
+            {
+                lines = {
+                    "HTTP/1.1 200 OK",
+                    "Connection: keep-alive, Close",
+                    "Content-Length: 2",
+                    "",
+                },
+                chunks = { "ok" },
+            },
+            {
+                lines = {
+                    "HTTP/1.0 200 OK",
+                    "Connection: x-keep-alive-hint",
+                    "Content-Length: 2",
+                    "",
+                },
+                chunks = { "ok" },
+            },
+            {
+                lines = {
+                    "HTTP/1.0 200 OK",
+                    "Connection: foo, Keep-Alive",
+                    "Content-Length: 2",
+                    "",
+                },
+                chunks = { "ok" },
+            },
+        })
+        local c = client.new("conn_tokens", {
+            dict_obj = fake.new(clock_of(box)),
+            clock = clock_of(box),
+        })
+
+        -- 1. HTTP/1.1 with substring "close" inside another token stays pooled.
+        assert.is_truthy(c:request_uri("http://127.0.0.1/"))
+        assert.equal(1, script.keepalive())
+
+        -- 2. HTTP/1.1 with exact token "Close" is closed.
+        assert.is_truthy(c:request_uri("http://127.0.0.1/"))
+        assert.equal(1, script.keepalive())
+
+        -- 3. HTTP/1.0 with substring "keep-alive" inside another token is closed.
+        assert.is_truthy(c:request_uri("http://127.0.0.1/"))
+        assert.equal(1, script.keepalive())
+
+        -- 4. HTTP/1.0 with exact token "Keep-Alive" stays pooled.
+        assert.is_truthy(c:request_uri("http://127.0.0.1/"))
+        assert.equal(2, script.keepalive())
     end)
 end)

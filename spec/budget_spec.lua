@@ -346,4 +346,37 @@ describe("budget", function()
         assert.is_true(b:can_acquire())
         assert.equal(2, gets)
     end)
+
+    it("keeps cold-worker stats_all strictly read-only when cfg is missing or updated", function()
+        local env = box(10)
+        _G.ngx.now = function()
+            return env.now
+        end
+        _G.ngx.shared = { retry_budget = env.dict }
+
+        -- Simulate a name registered in the shared index whose cfg key is absent.
+        env.dict:set("rb:\0names", "cold_svc\n")
+        env.dict:incr("rb:cold_svc:q:10", 50, 0, 20)
+
+        local sets = 0
+        local orig_set = env.dict.set
+        env.dict.set = function(d, k, v, ttl)
+            sets = sets + 1
+            return orig_set(d, k, v, ttl)
+        end
+
+        local all = budget.stats_all({ "retry_budget" })
+        assert.equal(50, all.retry_budget.cold_svc.requests)
+        assert.equal(0.2, all.retry_budget.cold_svc.allowed_ratio)
+        assert.equal(0, sets)
+        assert.is_nil(env.dict:get("rb:cold_svc:cfg"))
+
+        -- Once another worker writes real cfg, the next stats_all picks it up
+        -- and still performs zero shared-dict writes.
+        orig_set(env.dict, "rb:cold_svc:cfg", "10,0.5,0,0.1,open")
+        local all2 = budget.stats_all({ "retry_budget" })
+        assert.equal(0.5, all2.retry_budget.cold_svc.allowed_ratio)
+        assert.equal(25, all2.retry_budget.cold_svc.allowance)
+        assert.equal(0, sets)
+    end)
 end)

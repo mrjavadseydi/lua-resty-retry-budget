@@ -29,6 +29,7 @@ local PREV_KEY = { "prev_q_key", "prev_t_key", "prev_j_key",
 local zones = {}
 local seen = {}
 local objects = {}
+local stats_objects = {}
 local indexed = {}
 local cfg_written = {}
 
@@ -46,6 +47,7 @@ function _M._reset()
     clear_map(zones)
     clear_map(seen)
     clear_map(objects)
+    clear_map(stats_objects)
     clear_map(indexed)
     clear_map(cfg_written)
     log._reset()
@@ -76,6 +78,7 @@ function _M.register_name(dict, zone, name)
     if zones[zone] and zones[zone] ~= dict then
         seen[zone] = nil
         objects[zone] = nil
+        stats_objects[zone] = nil
         indexed[zone] = nil
         cfg_written[zone] = nil
     end
@@ -399,6 +402,33 @@ end
 
 local mt = { __index = _M }
 
+local function build_budget(name, zone, dict, clock, window, ratio, min_r,
+                            refresh, fail_mode)
+    local prefix = "rb:" .. name .. ":"
+    return setmetatable({
+        name = name,
+        zone = zone,
+        dict = dict,
+        clock = clock,
+        window_sec = window,
+        retry_ratio = ratio,
+        min_retries_per_sec = min_r,
+        refresh_interval = refresh,
+        fail_mode = fail_mode,
+        ttl = window + 1,
+        _p = {
+            prefix .. "q:",
+            prefix .. "t:",
+            prefix .. "j:",
+            prefix .. "hs:",
+            prefix .. "hw:",
+            prefix .. "e:",
+        },
+        _cache = new_cache(),
+        cfg_key = prefix .. "cfg",
+    }, mt)
+end
+
 function _M.new(name, opts)
     local ok, err = check_name(name)
     if not ok then
@@ -467,33 +497,13 @@ function _M.new(name, opts)
     if zones[zone] and zones[zone] ~= dict then
         seen[zone] = nil
         objects[zone] = nil
+        stats_objects[zone] = nil
         indexed[zone] = nil
         cfg_written[zone] = nil
     end
 
-    local prefix = "rb:" .. name .. ":"
-    local self = setmetatable({
-        name = name,
-        zone = zone,
-        dict = dict,
-        clock = opts.clock or default_clock,
-        window_sec = window,
-        retry_ratio = ratio,
-        min_retries_per_sec = min_r,
-        refresh_interval = refresh,
-        fail_mode = fail_mode,
-        ttl = window + 1,
-        _p = {
-            prefix .. "q:",
-            prefix .. "t:",
-            prefix .. "j:",
-            prefix .. "hs:",
-            prefix .. "hw:",
-            prefix .. "e:",
-        },
-        _cache = new_cache(),
-        cfg_key = prefix .. "cfg",
-    }, mt)
+    local self = build_budget(name, zone, dict, opts.clock or default_clock,
+                              window, ratio, min_r, refresh, fail_mode)
 
     local by_zone = objects[zone]
     if not by_zone then
@@ -501,6 +511,9 @@ function _M.new(name, opts)
         objects[zone] = by_zone
     end
     by_zone[name] = self
+    if stats_objects[zone] then
+        stats_objects[zone][name] = nil
+    end
     zones[zone] = dict
 
     local rok, rerr = _M.register_name(dict, zone, name)
@@ -648,7 +661,16 @@ local function parse_cfg(raw)
     ratio = tonumber(ratio)
     min_r = tonumber(min_r)
     refresh = tonumber(refresh)
-    if not w or not ratio or not min_r or not refresh then
+    if not w or w ~= floor(w) or w < 1 or w > 300 then
+        return nil
+    end
+    if not ratio or not (ratio >= 0 and ratio <= 10) then
+        return nil
+    end
+    if not min_r or not (min_r >= 0 and min_r < huge) then
+        return nil
+    end
+    if not refresh or not (refresh >= 0 and refresh < huge) then
         return nil
     end
     if mode ~= "open" and mode ~= "closed" then
@@ -658,25 +680,34 @@ local function parse_cfg(raw)
 end
 
 local function stats_from_cfg(dict, zone, name, clock)
-    local prefix = "rb:" .. name .. ":"
-    local cfg = dict:get(prefix .. "cfg")
-    local window, ratio, min_r, refresh, mode = parse_cfg(cfg)
-    if not window then
-        window, ratio, min_r, refresh, mode = 10, 0.2, 10, 0.1, "open"
-    end
-    local obj = _M.new(name, {
-        dict = zone,
-        dict_obj = dict,
-        clock = clock,
-        window_sec = window,
-        retry_ratio = ratio,
-        min_retries_per_sec = min_r,
-        refresh_interval = refresh,
-        fail_mode = mode,
-    })
-    if not obj then
+    if not check_name(name) then
         return nil
     end
+    local raw = dict:get("rb:" .. name .. ":cfg")
+    local window, ratio, min_r, refresh, mode = parse_cfg(raw)
+    if window then
+        local by_zone = stats_objects[zone]
+        local obj = by_zone and by_zone[name]
+        if not obj or obj.dict ~= dict or obj._cfg_raw ~= raw then
+            obj = build_budget(name, zone, dict, clock, window, ratio, min_r,
+                               refresh, mode)
+            obj._cfg_raw = raw
+            if not by_zone then
+                by_zone = {}
+                stats_objects[zone] = by_zone
+            end
+            by_zone[name] = obj
+        end
+        return obj:stats()
+    end
+    -- Missing or unparseable cfg: stay strictly read-only so a cold worker
+    -- does not overwrite shared cfg or permanently cache fallback defaults.
+    local by_zone = stats_objects[zone]
+    local cached = by_zone and by_zone[name]
+    if cached and cached.dict == dict then
+        return cached:stats()
+    end
+    local obj = build_budget(name, zone, dict, clock, 10, 0.2, 10, 0.1, "open")
     return obj:stats()
 end
 

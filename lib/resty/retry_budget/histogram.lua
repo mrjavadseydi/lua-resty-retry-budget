@@ -71,31 +71,71 @@ local function state_for(zone, name)
     if not st then
         local closed_counts = {}
         local prev_counts = {}
+        local counts = {}
+        local work_closed = {}
+        local work_prev = {}
+        local work_counts = {}
         for i = 1, N do
             closed_counts[i] = 0
             prev_counts[i] = 0
+            counts[i] = 0
+            work_closed[i] = 0
+            work_prev[i] = 0
+            work_counts[i] = 0
         end
         st = {
             zone = zone,
             name = name,
             keys = {},
             prev_keys = {},
+            work_prev_keys = {},
             slot = nil,
             closed_slot = nil,
             prev_settled = true,
             closed_counts = closed_counts,
             prev_counts = prev_counts,
-            counts = {},
+            counts = counts,
+            work_closed = work_closed,
+            work_prev = work_prev,
+            work_counts = work_counts,
             total = 0,
             refreshed_at = -huge,
             last_query_at = -huge,
             timer = false,
             have_counts = false,
+            unindexed = false,
             hcfg = nil,
         }
         registry[key] = st
     end
     return st
+end
+
+local function read_num(dict, key)
+    local v, err = dict:get(key)
+    if v == nil and type(err) == "string" then
+        return nil, err
+    end
+    if type(v) ~= "number" then
+        return 0
+    end
+    return v
+end
+
+local function try_register(st, now)
+    local budget = loaded["resty.retry_budget.budget"]
+        or require "resty.retry_budget.budget"
+    local rok, rerr = budget.register_name(st.dict, st.zone, st.name)
+    if rok then
+        st.unindexed = false
+        return true
+    end
+    st.unindexed = true
+    if rerr and rerr ~= "busy" then
+        log.warn(st.dict, st.name, "dict_op",
+                 "name registration failed: " .. rerr, now or st.clock())
+    end
+    return false
 end
 
 local function ensure_keys(st, slot)
@@ -117,15 +157,15 @@ local function refresh(st, now)
     local slot = floor(now / st.slot_sec)
     ensure_keys(st, slot)
     local nslots = floor(st.window_sec / st.slot_sec)
-    local closed = st.closed_counts
-    local prev = st.prev_counts
-    local prev_keys = st.prev_keys
     local dict = st.dict
 
     if st.closed_slot ~= slot then
+        local work_closed = st.work_closed
+        local work_prev = st.work_prev
+        local work_prev_keys = st.work_prev_keys
         for i = 1, N do
-            closed[i] = 0
-            prev[i] = 0
+            work_closed[i] = 0
+            work_prev[i] = 0
         end
         local from = slot - nslots + 1
         local to = slot - 1
@@ -134,45 +174,72 @@ local function refresh(st, now)
             if s == to then
                 for i = 1, N do
                     local k = base .. i
-                    prev_keys[i] = k
-                    local v = dict:get(k)
-                    if type(v) == "number" then
-                        prev[i] = v
-                        closed[i] = closed[i] + v
+                    work_prev_keys[i] = k
+                    local v, err = read_num(dict, k)
+                    if err then
+                        log.warn(dict, st.name, "dict_op",
+                                 "histogram read failed: " .. err, now)
+                        return nil, err
                     end
+                    work_prev[i] = v
+                    work_closed[i] = work_closed[i] + v
                 end
             else
                 for i = 1, N do
-                    local v = dict:get(base .. i)
-                    if type(v) == "number" then
-                        closed[i] = closed[i] + v
+                    local v, err = read_num(dict, base .. i)
+                    if err then
+                        log.warn(dict, st.name, "dict_op",
+                                 "histogram read failed: " .. err, now)
+                        return nil, err
                     end
+                    work_closed[i] = work_closed[i] + v
                 end
             end
         end
+        st.closed_counts, st.work_closed = work_closed, st.closed_counts
+        st.prev_counts, st.work_prev = work_prev, st.prev_counts
+        st.prev_keys, st.work_prev_keys = work_prev_keys, st.prev_keys
         st.closed_slot = slot
         st.prev_settled = (nslots < 2) or ((now - slot * st.slot_sec) >= 1)
     elseif not st.prev_settled then
+        local prev_keys = st.prev_keys
+        local work_prev = st.work_prev
         for i = 1, N do
-            local v = dict:get(prev_keys[i])
-            local nv = type(v) == "number" and v or 0
-            closed[i] = closed[i] - prev[i] + nv
-            prev[i] = nv
+            local v, err = read_num(dict, prev_keys[i])
+            if err then
+                log.warn(dict, st.name, "dict_op",
+                         "histogram read failed: " .. err, now)
+                return nil, err
+            end
+            work_prev[i] = v
         end
+        local closed = st.closed_counts
+        local prev = st.prev_counts
+        for i = 1, N do
+            closed[i] = closed[i] - prev[i] + work_prev[i]
+        end
+        st.prev_counts, st.work_prev = work_prev, prev
         if (now - slot * st.slot_sec) >= 1 then
             st.prev_settled = true
         end
     end
 
+    local closed = st.closed_counts
     local keys = st.keys
-    local counts = st.counts
+    local work_counts = st.work_counts
     local total = 0
     for i = 1, N do
-        local v = dict:get(keys[i])
-        local c = closed[i] + (type(v) == "number" and v or 0)
-        counts[i] = c
+        local v, err = read_num(dict, keys[i])
+        if err then
+            log.warn(dict, st.name, "dict_op",
+                     "histogram read failed: " .. err, now)
+            return nil, err
+        end
+        local c = closed[i] + v
+        work_counts[i] = c
         total = total + c
     end
+    st.counts, st.work_counts = work_counts, st.counts
     st.total = total
     st.refreshed_at = now
     st.have_counts = true
@@ -325,9 +392,7 @@ function _M.new(name, opts)
         st.prev_settled = true
     end
 
-    local budget = loaded["resty.retry_budget.budget"]
-        or require "resty.retry_budget.budget"
-    budget.register_name(dict, zone, name)
+    try_register(st)
     local hcfg_str = window .. "," .. slot .. "," .. min_samples
     if st.hcfg ~= hcfg_str then
         if dict:set("rb:" .. name .. ":hcfg", hcfg_str) then
@@ -344,6 +409,9 @@ function _M.record(self, ms)
     end
     local st = self._st
     local now = st.clock()
+    if st.unindexed then
+        try_register(st, now)
+    end
     local slot = floor(now / st.slot_sec)
     ensure_keys(st, slot)
     local b = _M.bucket_of(ms)
@@ -363,6 +431,9 @@ end
 function _M.samples(self)
     local st = self._st
     local now = st.clock()
+    if st.unindexed then
+        try_register(st, now)
+    end
     st.last_query_at = now
     refresh(st, now)
     ensure_timer(st)
@@ -380,6 +451,9 @@ function _M.percentile(self, p, min_samples)
     end
     local st = self._st
     local now = st.clock()
+    if st.unindexed then
+        try_register(st, now)
+    end
     st.last_query_at = now
     refresh(st, now)
     ensure_timer(st)
@@ -392,7 +466,8 @@ local function parse_hcfg(raw)
     end
     local w, s, m = raw:match("^(%d+),(%d+),(%d+)$")
     w, s, m = tonumber(w), tonumber(s), tonumber(m)
-    if not w or not s or not m or s < 1 or w % s ~= 0 then
+    if not w or not s or not m or w < 1 or w > 3600 or s < 1
+        or w % s ~= 0 or m < 0 then
         return nil
     end
     return w, s, m
@@ -401,27 +476,28 @@ end
 function _M.percentiles_for(dict, zone, name, clock)
     local empty = { p50 = nil, p95 = nil, p99 = nil }
     local st = registry[reg_key(zone, name)]
-    if not st then
-        local w, s, m = parse_hcfg(dict:get("rb:" .. name .. ":hcfg"))
+    if not st or st.dict ~= dict then
+        local raw_hcfg = dict:get("rb:" .. name .. ":hcfg")
+        local w, s, m = parse_hcfg(raw_hcfg)
         if not w then
             return empty
         end
-        local est = _M.new(name, {
-            dict = zone,
-            dict_obj = dict,
-            clock = clock,
-            window_sec = w,
-            slot_sec = s,
-            min_samples = m,
-        })
-        if not est then
-            return empty
-        end
-        st = est._st
-    elseif clock then
-        st.clock = clock
+        st = state_for(zone, name)
+        st.dict = dict
+        st.clock = clock or default_clock
+        st.window_sec = w
+        st.slot_sec = s
+        st.min_samples = m
+        st.ttl = w + s
+        st.prefix = "rb:" .. name .. ":L:"
+        st.hcfg = raw_hcfg
+        st.have_counts = false
+        st.refreshed_at = -huge
+        st.slot = nil
+        st.closed_slot = nil
+        st.prev_settled = true
     end
-    refresh(st, st.clock())
+    refresh(st, (clock or st.clock)())
     return {
         p50 = quantile(st, 50),
         p95 = quantile(st, 95),
