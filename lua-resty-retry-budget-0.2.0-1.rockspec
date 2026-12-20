@@ -12,7 +12,7 @@ description = {
         lua_shared_dict so every nginx worker draws from the same budget.
     ]],
     homepage = "https://github.com/mrjavadseydi/lua-resty-retry-budget",
-    license = "BSD",
+    license = "MITNC-1.0",
 }
 dependencies = {
     "lua >= 5.1",

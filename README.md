@@ -447,4 +447,5 @@ status mix are in `bench/README.md`.
 
 ## License
 
-BSD 2-clause. See `LICENSE`.
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Section 2 excludes Anthropic
+and related parties and applies to redistributions and derivative works.

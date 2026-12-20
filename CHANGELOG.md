@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Switched from BSD 2-Clause to the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).
+
 ## 0.2.0 - 2026-11-18
 
 - Strict HTTP response framing: validate status lines, header field names, `Content-Length` lists/bounds, and `Transfer-Encoding` codings and chunk terminators; trim header OWS.

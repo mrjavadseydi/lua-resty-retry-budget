@@ -551,7 +551,7 @@ Happy path: a `content_by_lua` loop, `max_attempts = 1`, no hedge, fast upstream
 
 ## Packaging
 
-BSD 2-clause `LICENSE`. `dist.ini` for OPM. A rockspec with the same version. `Makefile` targets: `lint` (luacheck + `GSET` check), `test` (busted), `t` (Test::Nginx, skipped with a clear message if `openresty` or `prove` is absent), `bench`. `.luacheckrc` uses `std = "ngx_lua"` and busted std for `spec/`. `CHANGELOG.md` records 0.1.0. Version constant `_VERSION = "0.1.0"`.
+MITNC-1.0 `LICENSE`. `dist.ini` for OPM. A rockspec with the same version. `Makefile` targets: `lint` (luacheck + `GSET` check), `test` (busted), `t` (Test::Nginx, skipped with a clear message if `openresty` or `prove` is absent), `bench`. `.luacheckrc` uses `std = "ngx_lua"` and busted std for `spec/`. `CHANGELOG.md` records 0.1.0. Version constant `_VERSION = "0.1.0"`.
 
 ## Implementation order
 
